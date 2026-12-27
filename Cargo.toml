@@ -1,0 +1,35 @@
+[package]
+name = "event_viewer"
+version = "1.0.0"
+edition = "2024"
+description = "Windows 11 x64 Event Log Viewer with config.json filtering, custom Event IDs, local channel browser, and HTML export"
+
+[[bin]]
+name = "EventViewer"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.38.1", default-features = false, features = [
+    "default_fonts",
+    "glow",
+] }
+egui_extras = "0.38.1"
+windows-sys = { version = "0.101.0", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_EventLog",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+quick-xml = "0.43.0"
+chrono = "0.4.46"
+rfd = "0.18.0"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -1,0 +1,10 @@
+/target/
+/EventViewer.exe
+*.exe
+*.pdb
+*.html
+*.cmd
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
