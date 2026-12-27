@@ -1,6 +1,7 @@
 use crate::config::{
-    AppConfig, EventIdEntry, EventIdPattern, LogConfig, default_config_path, load_config,
-    load_or_create_config, parse_custom_event_ids, save_config,
+    AppConfig, EventIdEntry, EventIdPattern, LogConfig, WindowState, default_config_path,
+    load_config, load_or_create_config, parse_custom_event_ids, save_config,
+    save_window_state_only,
 };
 use crate::elevation::{ElevationHandoffState, SavedLogFilter, relaunch_elevated};
 use crate::event_log::{
@@ -190,6 +191,7 @@ pub struct EventViewerApp {
     // Оформлення та статус
     dark_mode: bool,
     is_elevated: bool,
+    last_saved_window: WindowState,
     status_message: String,
     status_is_error: bool,
     last_exported_html: Option<PathBuf>,
@@ -233,6 +235,7 @@ impl EventViewerApp {
                 };
 
             let dark_mode = h.dark_mode;
+            let last_saved_window = config.window.clone().sanitized();
             let settings_draft = config.clone();
             let settings_selected_log_idx = if config.logs.is_empty() { None } else { Some(0) };
 
@@ -280,6 +283,7 @@ impl EventViewerApp {
                 local_channels_rx: None,
                 dark_mode,
                 is_elevated,
+                last_saved_window,
                 status_message: "Запущено з правами адміністратора. Завантаження вибраних журналів..."
                     .to_string(),
                 status_is_error: false,
@@ -312,6 +316,7 @@ impl EventViewerApp {
             }
 
             let dark_mode = config.dark_mode;
+            let last_saved_window = config.window.clone().sanitized();
             let settings_draft = config.clone();
             let settings_selected_log_idx = if config.logs.is_empty() { None } else { Some(0) };
 
@@ -359,6 +364,7 @@ impl EventViewerApp {
                 local_channels_rx: None,
                 dark_mode,
                 is_elevated,
+                last_saved_window,
                 status_message,
                 status_is_error,
                 last_exported_html: None,
@@ -408,6 +414,7 @@ impl EventViewerApp {
     }
 
     fn request_uac_elevation(&mut self, ctx: &egui::Context, denied_channels: &[String]) -> bool {
+        self.persist_window_state_if_changed();
         let state = self.snapshot_handoff_state();
         match relaunch_elevated(&state) {
             Ok(()) => {
@@ -426,6 +433,67 @@ impl EventViewerApp {
                 }
                 self.status_is_error = true;
                 false
+            }
+        }
+    }
+
+    fn update_window_state_from_viewport(&mut self, ui: &egui::Ui) {
+        // Підтримка F11 для повноекранного режиму
+        if ui.input(|i| i.key_pressed(egui::Key::F11)) {
+            let next_fs = !self.config.window.fullscreen;
+            self.config.window.fullscreen = next_fs;
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::Fullscreen(next_fs));
+        }
+
+        let vp = ui.input(|i| i.viewport().clone());
+        let is_minimized = vp.minimized.unwrap_or(false);
+
+        if !is_minimized {
+            if let Some(max) = vp.maximized {
+                self.config.window.maximized = max;
+            }
+            if let Some(fs) = vp.fullscreen {
+                self.config.window.fullscreen = fs;
+            }
+
+            // Зберігаємо звичайну (не розгорнуту) позицію та розмір вікна, щоб при виході
+            // з розгорнутого стану вікно поверталось у попереднє нормальне положення.
+            if !self.config.window.maximized && !self.config.window.fullscreen {
+                if let Some(outer) = vp.outer_rect {
+                    if outer.min.x.is_finite()
+                        && outer.min.y.is_finite()
+                        && (-10_000.0..=20_000.0).contains(&outer.min.x)
+                        && (-10_000.0..=20_000.0).contains(&outer.min.y)
+                    {
+                        self.config.window.x = Some(outer.min.x.round());
+                        self.config.window.y = Some(outer.min.y.round());
+                    }
+                }
+                if let Some(inner) = vp.inner_rect {
+                    if inner.width().is_finite()
+                        && inner.height().is_finite()
+                        && inner.width() >= 200.0
+                        && inner.height() >= 200.0
+                    {
+                        self.config.window.width = inner.width().round().clamp(920.0, 16_000.0);
+                        self.config.window.height = inner.height().round().clamp(600.0, 10_000.0);
+                    }
+                }
+            }
+        }
+
+        if vp.close_requested() {
+            self.persist_window_state_if_changed();
+        }
+    }
+
+    fn persist_window_state_if_changed(&mut self) {
+        let current = self.config.window.clone().sanitized();
+        self.config.window = current.clone();
+        if current != self.last_saved_window {
+            if save_window_state_only(&self.config_path, &current, &self.config).is_ok() {
+                self.last_saved_window = current;
             }
         }
     }
@@ -1065,7 +1133,9 @@ impl EventViewerApp {
                         self.config.dark_mode = self.dark_mode;
                         self.settings_draft.dark_mode = self.dark_mode;
                         apply_theme(ui.ctx(), self.dark_mode);
-                        let _ = save_config(&self.config_path, &self.config);
+                        if save_config(&self.config_path, &self.config).is_ok() {
+                            self.last_saved_window = self.config.window.clone().sanitized();
+                        }
                     }
                 });
             });
@@ -2435,11 +2505,13 @@ impl EventViewerApp {
         }
 
         if save_only || save_and_reload {
+            self.settings_draft.window = self.config.window.clone().sanitized();
             let normalized = self.settings_draft.clone().normalized();
             match save_config(&self.config_path, &normalized) {
                 Ok(()) => {
                     self.dark_mode = normalized.dark_mode;
                     apply_theme(ctx, self.dark_mode);
+                    self.last_saved_window = normalized.window.clone();
                     self.config = normalized;
                     self.ensure_log_filters_synced(true);
                     self.status_message = format!(
@@ -2468,6 +2540,7 @@ impl EventViewerApp {
 
 impl eframe::App for EventViewerApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.update_window_state_from_viewport(ui);
         self.poll_background_tasks();
         let visible_indices = self.filtered_sorted_indices();
 
@@ -2476,6 +2549,10 @@ impl eframe::App for EventViewerApp {
         self.render_left_sidebar(ui);
         self.render_central_table(ui, &visible_indices);
         self.render_settings_window(ui.ctx());
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.persist_window_state_if_changed();
     }
 }
 

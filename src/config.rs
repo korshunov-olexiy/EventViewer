@@ -55,6 +55,67 @@ fn default_max_events() -> usize {
     500
 }
 
+fn default_window_width() -> f32 {
+    1380.0
+}
+
+fn default_window_height() -> f32 {
+    860.0
+}
+
+/// Збережений стан головного вікна програми у `config.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WindowState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y: Option<f32>,
+    #[serde(default = "default_window_width")]
+    pub width: f32,
+    #[serde(default = "default_window_height")]
+    pub height: f32,
+    #[serde(default)]
+    pub maximized: bool,
+    #[serde(default)]
+    pub fullscreen: bool,
+}
+
+impl Default for WindowState {
+    fn default() -> Self {
+        Self {
+            x: None,
+            y: None,
+            width: default_window_width(),
+            height: default_window_height(),
+            maximized: false,
+            fullscreen: false,
+        }
+    }
+}
+
+impl WindowState {
+    pub fn sanitized(mut self) -> Self {
+        let valid_coord = |v: f32| v.is_finite() && (-10_000.0..=20_000.0).contains(&v);
+        self.x = self.x.filter(|&v| valid_coord(v)).map(f32::round);
+        self.y = self.y.filter(|&v| valid_coord(v)).map(f32::round);
+        if self.x.is_none() || self.y.is_none() {
+            self.x = None;
+            self.y = None;
+        }
+        self.width = if self.width.is_finite() {
+            self.width.round().clamp(920.0, 16_000.0)
+        } else {
+            default_window_width()
+        };
+        self.height = if self.height.is_finite() {
+            self.height.round().clamp(600.0, 10_000.0)
+        } else {
+            default_window_height()
+        };
+        self
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LogConfig {
     /// Точна назва каналу Windows Event Log (наприклад, "System", "Application",
@@ -95,6 +156,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub dark_mode: bool,
     #[serde(default)]
+    pub window: WindowState,
+    #[serde(default)]
     pub logs: Vec<LogConfig>,
 }
 
@@ -103,6 +166,7 @@ impl Default for AppConfig {
         Self {
             max_events_per_log: 500,
             dark_mode: false,
+            window: WindowState::default(),
             logs: vec![
                 LogConfig {
                     name: "System".to_string(),
@@ -177,6 +241,7 @@ impl AppConfig {
             self.max_events_per_log = default_max_events();
         }
         self.max_events_per_log = self.max_events_per_log.clamp(10, 50_000);
+        self.window = self.window.sanitized();
         for log in &mut self.logs {
             log.name = log.name.trim().to_string();
             let mut seen = HashSet::new();
@@ -343,6 +408,19 @@ pub fn save_config(path: &Path, config: &AppConfig) -> Result<(), String> {
         .map_err(|e| format!("Не вдалося записати '{}': {e}", path.display()))
 }
 
+/// Оновлює лише секцію `"window"` у файлі `config.json` на диску (не затираючи тимчасові
+/// незбережені зміни користувача в інших полях). Якщо файл відсутній — зберігає `fallback_config`.
+pub fn save_window_state_only(
+    path: &Path,
+    window: &WindowState,
+    fallback_config: &AppConfig,
+) -> Result<(), String> {
+    let sanitized = window.clone().sanitized();
+    let mut cfg = load_config(path).unwrap_or_else(|_| fallback_config.clone());
+    cfg.window = sanitized;
+    save_config(path, &cfg)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -404,5 +482,38 @@ mod tests {
     fn rejects_invalid_custom_event_id() {
         let err = parse_custom_event_ids("100, abc").unwrap_err();
         assert!(err.contains("abc"));
+    }
+
+    #[test]
+    fn sanitizes_window_state_and_rejects_minimized_coords() {
+        let bad = WindowState {
+            x: Some(-32000.0),
+            y: Some(-32000.0),
+            width: 300.0,
+            height: 200.0,
+            maximized: true,
+            fullscreen: false,
+        }
+        .sanitized();
+        assert_eq!(bad.x, None);
+        assert_eq!(bad.y, None);
+        assert_eq!(bad.width, 920.0);
+        assert_eq!(bad.height, 600.0);
+        assert!(bad.maximized);
+
+        let good = WindowState {
+            x: Some(120.4),
+            y: Some(85.6),
+            width: 1500.2,
+            height: 900.8,
+            maximized: false,
+            fullscreen: true,
+        }
+        .sanitized();
+        assert_eq!(good.x, Some(120.0));
+        assert_eq!(good.y, Some(86.0));
+        assert_eq!(good.width, 1500.0);
+        assert_eq!(good.height, 901.0);
+        assert!(good.fullscreen);
     }
 }

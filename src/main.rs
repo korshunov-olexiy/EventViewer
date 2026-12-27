@@ -50,10 +50,22 @@ fn configure_windows_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
+fn load_initial_window_state(handoff: Option<&elevation::ElevationHandoffState>) -> config::WindowState {
+    if let Some(h) = handoff {
+        return h.config.window.clone().sanitized();
+    }
+    let cfg_path = config::default_config_path();
+    config::load_config(&cfg_path)
+        .map(|c| c.window.sanitized())
+        .unwrap_or_default()
+}
+
 fn main() -> eframe::Result {
     let is_elevated = elevation::is_process_elevated();
     let handoff = elevation::parse_restore_state_arg()
         .and_then(|path| elevation::take_handoff_state(&path).ok());
+
+    let win = load_initial_window_state(handoff.as_ref());
 
     let window_title = if is_elevated {
         "EventViewer (Адміністратор)"
@@ -61,11 +73,22 @@ fn main() -> eframe::Result {
         "EventViewer"
     };
 
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title(window_title)
+        .with_inner_size([win.width, win.height])
+        .with_min_inner_size([920.0, 600.0]);
+
+    if let (Some(x), Some(y)) = (win.x, win.y) {
+        viewport = viewport.with_position([x, y]);
+    }
+    if win.fullscreen {
+        viewport = viewport.with_fullscreen(true);
+    } else if win.maximized {
+        viewport = viewport.with_maximized(true);
+    }
+
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title(window_title)
-            .with_inner_size([1380.0, 860.0])
-            .with_min_inner_size([920.0, 600.0]),
+        viewport,
         ..Default::default()
     };
 
