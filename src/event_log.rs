@@ -121,6 +121,7 @@ pub struct LogQuerySpec {
 pub struct LogWarning {
     pub channel: String,
     pub message: String,
+    pub access_denied: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -258,6 +259,35 @@ pub fn build_xpath_queries(patterns: &[EventIdPattern]) -> Vec<String> {
         .collect()
 }
 
+/// Швидко перевіряє, чи повертає Windows `ERROR_ACCESS_DENIED` при спробі відкрити журнал.
+/// Використовується перед запитом, щоб миттєво запросити права адміністратора (UAC).
+pub fn channel_requires_elevation(channel: &str) -> bool {
+    let channel_w = to_wide_null(channel);
+    let query_w = to_wide_null("*");
+    let raw_query = unsafe {
+        EvtQuery(
+            0,
+            channel_w.as_ptr(),
+            query_w.as_ptr(),
+            (EvtQueryChannelPath | EvtQueryReverseDirection) as u32,
+        )
+    };
+    if let Some(_handle) = EvtHandle::new(raw_query) {
+        false
+    } else {
+        unsafe { GetLastError() == ERROR_ACCESS_DENIED }
+    }
+}
+
+/// Повертає перелік журналів зі списку запиту, для яких потрібні права адміністратора.
+pub fn find_access_denied_channels(specs: &[LogQuerySpec]) -> Vec<String> {
+    specs
+        .iter()
+        .filter(|s| channel_requires_elevation(&s.channel))
+        .map(|s| s.channel.clone())
+        .collect()
+}
+
 /// Виконує запит до всіх вказаних журналів Windows Event Log.
 pub fn query_logs(specs: &[LogQuerySpec], cancel: &Arc<AtomicBool>) -> QueryResult {
     let started = Instant::now();
@@ -278,11 +308,12 @@ pub fn query_logs(specs: &[LogQuerySpec], cancel: &Arc<AtomicBool>) -> QueryResu
                 per_channel_counts.insert(spec.channel.clone(), channel_events.len());
                 all_events.append(&mut channel_events);
             }
-            Err(err_msg) => {
+            Err((err_code, err_msg)) => {
                 per_channel_counts.insert(spec.channel.clone(), 0);
                 warnings.push(LogWarning {
                     channel: spec.channel.clone(),
                     message: err_msg,
+                    access_denied: err_code == ERROR_ACCESS_DENIED,
                 });
             }
         }
@@ -308,7 +339,7 @@ fn query_single_channel(
     spec: &LogQuerySpec,
     cancel: &Arc<AtomicBool>,
     publisher_cache: &mut HashMap<String, Option<EvtHandle>>,
-) -> Result<Vec<EventRecord>, String> {
+) -> Result<Vec<EventRecord>, (u32, String)> {
     let xpaths = build_xpath_queries(&spec.patterns);
     let channel_w = to_wide_null(&spec.channel);
     let mut seen_record_ids: HashSet<u64> = HashSet::new();
@@ -333,7 +364,7 @@ fn query_single_channel(
 
         let Some(query_handle) = EvtHandle::new(raw_query) else {
             let err = unsafe { GetLastError() };
-            return Err(win32_error_message_uk(err));
+            return Err((err, win32_error_message_uk(err)));
         };
 
         let mut chunk_collected = 0usize;
@@ -833,5 +864,13 @@ mod tests {
         assert!(res.events.len() <= 5);
         assert!(!res.events[0].message.is_empty());
         assert!(!res.events[0].time_local.is_empty());
+    }
+
+    #[test]
+    fn probes_system_channel_accessibility() {
+        assert!(
+            !channel_requires_elevation("System"),
+            "System channel should not report access denied"
+        );
     }
 }

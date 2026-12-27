@@ -93,6 +93,8 @@ pub struct AppConfig {
     #[serde(default = "default_max_events")]
     pub max_events_per_log: usize,
     #[serde(default)]
+    pub dark_mode: bool,
+    #[serde(default)]
     pub logs: Vec<LogConfig>,
 }
 
@@ -100,6 +102,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             max_events_per_log: 500,
+            dark_mode: false,
             logs: vec![
                 LogConfig {
                     name: "System".to_string(),
@@ -362,6 +365,7 @@ mod tests {
 
         let cfg: AppConfig = serde_json::from_str(json).expect("valid config");
         assert_eq!(cfg.max_events_per_log, 250);
+        assert!(!cfg.dark_mode);
         assert_eq!(cfg.logs.len(), 1);
         assert!(cfg.logs[0].enabled);
         assert_eq!(cfg.logs[0].event_ids.len(), 3);

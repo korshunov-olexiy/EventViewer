@@ -2,6 +2,7 @@
 
 mod app;
 mod config;
+mod elevation;
 mod event_log;
 mod html_export;
 
@@ -50,9 +51,19 @@ fn configure_windows_fonts(ctx: &egui::Context) {
 }
 
 fn main() -> eframe::Result {
+    let is_elevated = elevation::is_process_elevated();
+    let handoff = elevation::parse_restore_state_arg()
+        .and_then(|path| elevation::take_handoff_state(&path).ok());
+
+    let window_title = if is_elevated {
+        "EventViewer (Адміністратор)"
+    } else {
+        "EventViewer"
+    };
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("EventViewer")
+            .with_title(window_title)
             .with_inner_size([1380.0, 860.0])
             .with_min_inner_size([920.0, 600.0]),
         ..Default::default()
@@ -61,10 +72,13 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "EventViewer",
         options,
-        Box::new(|cc| {
+        Box::new(move |cc| {
             configure_windows_fonts(&cc.egui_ctx);
-            cc.egui_ctx.set_visuals(egui::Visuals::light());
-            Ok(Box::new(app::EventViewerApp::new(&cc.egui_ctx)))
+            Ok(Box::new(app::EventViewerApp::new(
+                &cc.egui_ctx,
+                handoff,
+                is_elevated,
+            )))
         }),
     )
 }

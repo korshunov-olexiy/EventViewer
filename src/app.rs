@@ -2,9 +2,10 @@ use crate::config::{
     AppConfig, EventIdEntry, EventIdPattern, LogConfig, default_config_path, load_config,
     load_or_create_config, parse_custom_event_ids, save_config,
 };
+use crate::elevation::{ElevationHandoffState, SavedLogFilter, relaunch_elevated};
 use crate::event_log::{
     EventLevel, EventRecord, LogQuerySpec, LogWarning, QueryResult, enumerate_local_channels,
-    query_logs,
+    find_access_denied_channels, query_logs,
 };
 use crate::html_export::{ExportMetadata, save_html_report};
 use chrono::{Local, Utc};
@@ -91,6 +92,26 @@ impl TimeFilter {
             Self::Last30Days => Some(now_ms - 30 * 86_400_000),
         }
     }
+
+    fn to_idx(&self) -> u8 {
+        match self {
+            Self::All => 0,
+            Self::LastHour => 1,
+            Self::Last24Hours => 2,
+            Self::Last7Days => 3,
+            Self::Last30Days => 4,
+        }
+    }
+
+    fn from_idx(idx: u8) -> Self {
+        match idx {
+            1 => Self::LastHour,
+            2 => Self::Last24Hours,
+            3 => Self::Last7Days,
+            4 => Self::Last30Days,
+            _ => Self::All,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -168,89 +189,245 @@ pub struct EventViewerApp {
 
     // Оформлення та статус
     dark_mode: bool,
+    is_elevated: bool,
     status_message: String,
     status_is_error: bool,
     last_exported_html: Option<PathBuf>,
     computer_name: String,
 }
 
+fn apply_theme(ctx: &egui::Context, dark_mode: bool) {
+    ctx.set_visuals(if dark_mode {
+        egui::Visuals::dark()
+    } else {
+        egui::Visuals::light()
+    });
+}
+
 impl EventViewerApp {
-    pub fn new(ctx: &egui::Context) -> Self {
-        let config_path = default_config_path();
-        let (config, status_message, status_is_error) = match load_or_create_config(&config_path) {
-            Ok((cfg, true)) => (
-                cfg,
-                format!("Створено стандартний конфігураційний файл: {}", config_path.display()),
-                false,
-            ),
-            Ok((cfg, false)) => (
-                cfg,
-                format!("Завантажено конфігурацію: {}", config_path.display()),
-                false,
-            ),
-            Err(err) => (AppConfig::default(), err, true),
+    pub fn new(
+        ctx: &egui::Context,
+        handoff: Option<ElevationHandoffState>,
+        is_elevated: bool,
+    ) -> Self {
+        let computer_name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "LocalPC".to_string());
+
+        let mut app = if let Some(h) = handoff {
+            let config = h.config.normalized();
+            let mut log_filters = HashMap::new();
+            for log in &config.logs {
+                let mut st = LogFilterState::from_log_config(log);
+                if let Some(saved) = h.log_filters.get(&log.name) {
+                    st.selected_config_ids = saved.selected_config_ids.iter().copied().collect();
+                    st.custom_ids_input = saved.custom_ids_input.clone();
+                    st.use_custom_ids = saved.use_custom_ids;
+                    st.reparse_custom();
+                }
+                log_filters.insert(log.name.clone(), st);
+            }
+
+            let (global_custom_ids, global_custom_ids_error) =
+                match parse_custom_event_ids(&h.global_custom_ids_input) {
+                    Ok(p) => (p, None),
+                    Err(e) => (Vec::new(), Some(e)),
+                };
+
+            let dark_mode = h.dark_mode;
+            let settings_draft = config.clone();
+            let settings_selected_log_idx = if config.logs.is_empty() { None } else { Some(0) };
+
+            Self {
+                config,
+                config_path: h.config_path,
+                log_filters,
+                global_custom_ids_input: h.global_custom_ids_input,
+                global_custom_ids,
+                global_custom_ids_error,
+                use_global_custom_ids: h.use_global_custom_ids,
+                selected_log_name: h.selected_log_name,
+                query_needs_refresh: false,
+                events: Vec::new(),
+                warnings: Vec::new(),
+                per_channel_counts: HashMap::new(),
+                last_elapsed_ms: None,
+                is_loading: false,
+                cancel_flag: None,
+                query_rx: None,
+                search_query: h.search_query,
+                show_critical: h.show_critical,
+                show_error: h.show_error,
+                show_warning: h.show_warning,
+                show_info: h.show_info,
+                show_verbose: h.show_verbose,
+                time_filter: TimeFilter::from_idx(h.time_filter_idx),
+                sort_column: SortColumn::Time,
+                sort_ascending: false,
+                selected_event_key: None,
+                detail_tab: DetailTab::Details,
+                show_settings_window: false,
+                settings_draft,
+                settings_selected_log_idx,
+                settings_new_event_id: String::new(),
+                settings_new_event_name: String::new(),
+                settings_manual_channel: String::new(),
+                settings_channel_search: String::new(),
+                settings_hide_added_channels: false,
+                settings_feedback: None,
+                local_channels: Vec::new(),
+                local_channels_loaded: false,
+                local_channels_loading: false,
+                local_channels_error: None,
+                local_channels_rx: None,
+                dark_mode,
+                is_elevated,
+                status_message: "Запущено з правами адміністратора. Завантаження вибраних журналів..."
+                    .to_string(),
+                status_is_error: false,
+                last_exported_html: None,
+                computer_name,
+            }
+        } else {
+            let config_path = default_config_path();
+            let (config, status_message, status_is_error) = match load_or_create_config(&config_path)
+            {
+                Ok((cfg, true)) => (
+                    cfg,
+                    format!(
+                        "Створено стандартний конфігураційний файл: {}",
+                        config_path.display()
+                    ),
+                    false,
+                ),
+                Ok((cfg, false)) => (
+                    cfg,
+                    format!("Завантажено конфігурацію: {}", config_path.display()),
+                    false,
+                ),
+                Err(err) => (AppConfig::default(), err, true),
+            };
+
+            let mut log_filters = HashMap::new();
+            for log in &config.logs {
+                log_filters.insert(log.name.clone(), LogFilterState::from_log_config(log));
+            }
+
+            let dark_mode = config.dark_mode;
+            let settings_draft = config.clone();
+            let settings_selected_log_idx = if config.logs.is_empty() { None } else { Some(0) };
+
+            Self {
+                config,
+                config_path,
+                log_filters,
+                global_custom_ids_input: String::new(),
+                global_custom_ids: Vec::new(),
+                global_custom_ids_error: None,
+                use_global_custom_ids: true,
+                selected_log_name: None,
+                query_needs_refresh: false,
+                events: Vec::new(),
+                warnings: Vec::new(),
+                per_channel_counts: HashMap::new(),
+                last_elapsed_ms: None,
+                is_loading: false,
+                cancel_flag: None,
+                query_rx: None,
+                search_query: String::new(),
+                show_critical: true,
+                show_error: true,
+                show_warning: true,
+                show_info: true,
+                show_verbose: true,
+                time_filter: TimeFilter::All,
+                sort_column: SortColumn::Time,
+                sort_ascending: false,
+                selected_event_key: None,
+                detail_tab: DetailTab::Details,
+                show_settings_window: false,
+                settings_draft,
+                settings_selected_log_idx,
+                settings_new_event_id: String::new(),
+                settings_new_event_name: String::new(),
+                settings_manual_channel: String::new(),
+                settings_channel_search: String::new(),
+                settings_hide_added_channels: false,
+                settings_feedback: None,
+                local_channels: Vec::new(),
+                local_channels_loaded: false,
+                local_channels_loading: false,
+                local_channels_error: None,
+                local_channels_rx: None,
+                dark_mode,
+                is_elevated,
+                status_message,
+                status_is_error,
+                last_exported_html: None,
+                computer_name,
+            }
         };
 
-        let mut log_filters = HashMap::new();
-        for log in &config.logs {
-            log_filters.insert(log.name.clone(), LogFilterState::from_log_config(log));
+        apply_theme(ctx, app.dark_mode);
+        app.start_query(ctx, false);
+        app
+    }
+
+    fn snapshot_handoff_state(&self) -> ElevationHandoffState {
+        let mut filters = HashMap::new();
+        for (name, st) in &self.log_filters {
+            let mut ids: Vec<u32> = st.selected_config_ids.iter().copied().collect();
+            ids.sort_unstable();
+            filters.insert(
+                name.clone(),
+                SavedLogFilter {
+                    selected_config_ids: ids,
+                    custom_ids_input: st.custom_ids_input.clone(),
+                    use_custom_ids: st.use_custom_ids,
+                },
+            );
         }
 
-        let computer_name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "LocalPC".to_string());
-        let settings_draft = config.clone();
-        let settings_selected_log_idx = if config.logs.is_empty() { None } else { Some(0) };
+        let mut cfg = self.config.clone();
+        cfg.dark_mode = self.dark_mode;
 
-        let mut app = Self {
-            config,
-            config_path,
-            log_filters,
-            global_custom_ids_input: String::new(),
-            global_custom_ids: Vec::new(),
-            global_custom_ids_error: None,
-            use_global_custom_ids: true,
-            selected_log_name: None,
-            query_needs_refresh: false,
-            events: Vec::new(),
-            warnings: Vec::new(),
-            per_channel_counts: HashMap::new(),
-            last_elapsed_ms: None,
-            is_loading: false,
-            cancel_flag: None,
-            query_rx: None,
-            search_query: String::new(),
-            show_critical: true,
-            show_error: true,
-            show_warning: true,
-            show_info: true,
-            show_verbose: true,
-            time_filter: TimeFilter::All,
-            sort_column: SortColumn::Time,
-            sort_ascending: false,
-            selected_event_key: None,
-            detail_tab: DetailTab::Details,
-            show_settings_window: false,
-            settings_draft,
-            settings_selected_log_idx,
-            settings_new_event_id: String::new(),
-            settings_new_event_name: String::new(),
-            settings_manual_channel: String::new(),
-            settings_channel_search: String::new(),
-            settings_hide_added_channels: false,
-            settings_feedback: None,
-            local_channels: Vec::new(),
-            local_channels_loaded: false,
-            local_channels_loading: false,
-            local_channels_error: None,
-            local_channels_rx: None,
-            dark_mode: false,
-            status_message,
-            status_is_error,
-            last_exported_html: None,
-            computer_name,
-        };
+        ElevationHandoffState {
+            config_path: self.config_path.clone(),
+            config: cfg,
+            selected_log_name: self.selected_log_name.clone(),
+            log_filters: filters,
+            global_custom_ids_input: self.global_custom_ids_input.clone(),
+            use_global_custom_ids: self.use_global_custom_ids,
+            search_query: self.search_query.clone(),
+            show_critical: self.show_critical,
+            show_error: self.show_error,
+            show_warning: self.show_warning,
+            show_info: self.show_info,
+            show_verbose: self.show_verbose,
+            time_filter_idx: self.time_filter.to_idx(),
+            dark_mode: self.dark_mode,
+        }
+    }
 
-        app.start_query(ctx);
-        app
+    fn request_uac_elevation(&mut self, ctx: &egui::Context, denied_channels: &[String]) -> bool {
+        let state = self.snapshot_handoff_state();
+        match relaunch_elevated(&state) {
+            Ok(()) => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                true
+            }
+            Err(err) => {
+                if denied_channels.is_empty() {
+                    self.status_message = err;
+                } else {
+                    self.status_message = format!(
+                        "{} (потрібні права для: {})",
+                        err,
+                        denied_channels.join(", ")
+                    );
+                }
+                self.status_is_error = true;
+                false
+            }
+        }
     }
 
     fn ensure_log_filters_synced(&mut self, select_all_for_new: bool) {
@@ -370,7 +547,7 @@ impl EventViewerApp {
         specs
     }
 
-    fn start_query(&mut self, ctx: &egui::Context) {
+    fn start_query(&mut self, ctx: &egui::Context, allow_uac_elevation: bool) {
         if let Some(prev_cancel) = &self.cancel_flag {
             prev_cancel.store(true, Ordering::Relaxed);
         }
@@ -389,11 +566,29 @@ impl EventViewerApp {
             return;
         }
 
+        // Якщо користувач вибрав хоча б один журнал, для якого потрібні права адміністратора,
+        // і поточний процес не підвищений — запитуємо UAC та перезапускаємося з тими ж вибраними журналами.
+        let mut uac_cancelled_notice: Option<String> = None;
+        if allow_uac_elevation && !self.is_elevated {
+            let denied = find_access_denied_channels(&specs);
+            if !denied.is_empty() {
+                if self.request_uac_elevation(ctx, &denied) {
+                    return;
+                }
+                uac_cancelled_notice = Some(self.status_message.clone());
+            }
+        }
+
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel_flag = Some(Arc::clone(&cancel));
         self.is_loading = true;
-        self.status_message = format!("Читання журналів Windows ({} шт.)...", specs.len());
-        self.status_is_error = false;
+        if let Some(notice) = uac_cancelled_notice {
+            self.status_message = notice;
+            self.status_is_error = true;
+        } else {
+            self.status_message = format!("Читання журналів Windows ({} шт.)...", specs.len());
+            self.status_is_error = false;
+        }
 
         let (tx, rx) = mpsc::channel();
         self.query_rx = Some(rx);
@@ -698,6 +893,8 @@ impl EventViewerApp {
         match load_config(&path) {
             Ok(cfg) => {
                 self.config_path = path;
+                self.dark_mode = cfg.dark_mode;
+                apply_theme(ctx, self.dark_mode);
                 self.config = cfg;
                 self.log_filters.clear();
                 for log in &self.config.logs {
@@ -710,7 +907,7 @@ impl EventViewerApp {
                     self.config_path.display()
                 );
                 self.status_is_error = false;
-                self.start_query(ctx);
+                self.start_query(ctx, false);
             }
             Err(err) => {
                 self.status_message = err;
@@ -738,6 +935,16 @@ impl EventViewerApp {
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 ui.strong(egui::RichText::new("EventViewer").size(16.0));
+                if self.is_elevated {
+                    ui.colored_label(
+                        if self.dark_mode {
+                            egui::Color32::from_rgb(74, 222, 128)
+                        } else {
+                            egui::Color32::from_rgb(22, 130, 58)
+                        },
+                        egui::RichText::new("[Адміністратор]").small().strong(),
+                    );
+                }
                 ui.separator();
 
                 let refresh_btn = if self.query_needs_refresh && !self.is_loading {
@@ -756,7 +963,7 @@ impl EventViewerApp {
                 };
 
                 if ui.add_enabled(!self.is_loading, refresh_btn).clicked() {
-                    self.start_query(ui.ctx());
+                    self.start_query(ui.ctx(), true);
                 }
 
                 if self.is_loading {
@@ -855,11 +1062,10 @@ impl EventViewerApp {
                     };
                     if ui.button(theme_lbl).clicked() {
                         self.dark_mode = !self.dark_mode;
-                        ui.ctx().set_visuals(if self.dark_mode {
-                            egui::Visuals::dark()
-                        } else {
-                            egui::Visuals::light()
-                        });
+                        self.config.dark_mode = self.dark_mode;
+                        self.settings_draft.dark_mode = self.dark_mode;
+                        apply_theme(ui.ctx(), self.dark_mode);
+                        let _ = save_config(&self.config_path, &self.config);
                     }
                 });
             });
@@ -952,6 +1158,10 @@ impl EventViewerApp {
 
                                 if resp.clicked() {
                                     self.selected_log_name = Some(log.name.clone());
+                                    if !log.enabled {
+                                        log.enabled = true;
+                                        toggled_enable = true;
+                                    }
                                 }
                             });
                         }
@@ -1303,7 +1513,7 @@ impl EventViewerApp {
             self.open_settings_window(ui.ctx());
         }
         if trigger_refresh {
-            self.start_query(ui.ctx());
+            self.start_query(ui.ctx(), true);
         }
     }
 
@@ -1527,6 +1737,8 @@ impl EventViewerApp {
         egui::CentralPanel::default().show(ui, |ui| {
             // Банер попереджень (наприклад, відмовлено у доступі до журналу Security)
             if !self.warnings.is_empty() {
+                let mut elevate_now = false;
+                let has_access_denied = self.warnings.iter().any(|w| w.access_denied);
                 egui::Frame::group(ui.style())
                     .fill(if self.dark_mode {
                         egui::Color32::from_rgb(65, 45, 18)
@@ -1534,19 +1746,54 @@ impl EventViewerApp {
                         egui::Color32::from_rgb(255, 247, 224)
                     })
                     .show(ui, |ui| {
-                        for w in &self.warnings {
-                            ui.label(
-                                egui::RichText::new(format!("⚠ {}: {}", w.channel, w.message))
-                                    .small()
-                                    .color(if self.dark_mode {
-                                        egui::Color32::from_rgb(253, 224, 71)
-                                    } else {
-                                        egui::Color32::from_rgb(146, 64, 14)
-                                    }),
-                            );
-                        }
+                        ui.horizontal_wrapped(|ui| {
+                            ui.vertical(|ui| {
+                                for w in &self.warnings {
+                                    ui.label(
+                                        egui::RichText::new(format!("⚠ {}: {}", w.channel, w.message))
+                                            .small()
+                                            .color(if self.dark_mode {
+                                                egui::Color32::from_rgb(253, 224, 71)
+                                            } else {
+                                                egui::Color32::from_rgb(146, 64, 14)
+                                            }),
+                                    );
+                                }
+                            });
+                            if has_access_denied && !self.is_elevated {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    egui::RichText::new(
+                                                        "Запросити права адміністратора (UAC)",
+                                                    )
+                                                    .strong()
+                                                    .color(egui::Color32::WHITE),
+                                                )
+                                                .fill(egui::Color32::from_rgb(15, 108, 189)),
+                                            )
+                                            .clicked()
+                                        {
+                                            elevate_now = true;
+                                        }
+                                    },
+                                );
+                            }
+                        });
                     });
                 ui.add_space(4.0);
+                if elevate_now {
+                    let denied: Vec<String> = self
+                        .warnings
+                        .iter()
+                        .filter(|w| w.access_denied)
+                        .map(|w| w.channel.clone())
+                        .collect();
+                    self.request_uac_elevation(ui.ctx(), &denied);
+                }
             }
 
             // Панель фільтрів таблиці
@@ -1723,7 +1970,7 @@ impl EventViewerApp {
             .default_size([980.0, 640.0])
             .min_size([740.0, 480.0])
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(
                         egui::RichText::new(format!(
                             "Файл конфігурації: {}",
@@ -1739,6 +1986,10 @@ impl EventViewerApp {
                                 .speed(25),
                         );
                         ui.label("Макс. подій на журнал:");
+                        ui.separator();
+                        ui.selectable_value(&mut self.settings_draft.dark_mode, true, "Темна");
+                        ui.selectable_value(&mut self.settings_draft.dark_mode, false, "Світла");
+                        ui.label("Тема:");
                     });
                 });
                 ui.separator();
@@ -2187,6 +2438,8 @@ impl EventViewerApp {
             let normalized = self.settings_draft.clone().normalized();
             match save_config(&self.config_path, &normalized) {
                 Ok(()) => {
+                    self.dark_mode = normalized.dark_mode;
+                    apply_theme(ctx, self.dark_mode);
                     self.config = normalized;
                     self.ensure_log_filters_synced(true);
                     self.status_message = format!(
@@ -2200,7 +2453,7 @@ impl EventViewerApp {
                     ));
                     if save_and_reload {
                         self.show_settings_window = false;
-                        self.start_query(ctx);
+                        self.start_query(ctx, true);
                     } else {
                         self.query_needs_refresh = true;
                     }
