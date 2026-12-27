@@ -1,7 +1,7 @@
 use crate::config::{
-    AppConfig, EventIdEntry, EventIdPattern, LogConfig, WindowState, default_config_path,
-    load_config, load_or_create_config, parse_custom_event_ids, save_config,
-    save_window_state_only,
+    AppConfig, DateRangeFilter, EventIdEntry, EventIdPattern, LogConfig, QueryLimitMode,
+    WindowState, default_config_path, load_config, load_or_create_config, parse_custom_event_ids,
+    parse_date_range_local, save_config, save_window_state_only,
 };
 use crate::elevation::{ElevationHandoffState, SavedLogFilter, relaunch_elevated};
 use crate::event_log::{
@@ -556,7 +556,7 @@ impl EventViewerApp {
         }
     }
 
-    fn build_query_specs(&self) -> Vec<LogQuerySpec> {
+    fn build_query_specs(&self, date_range: Option<DateRangeFilter>) -> Vec<LogQuerySpec> {
         let mut specs = Vec::new();
         for log in &self.config.logs {
             if !log.enabled {
@@ -609,7 +609,8 @@ impl EventViewerApp {
             specs.push(LogQuerySpec {
                 channel: log.name.clone(),
                 patterns,
-                max_events: self.config.max_events_per_log,
+                max_events: self.config.effective_max_events(),
+                date_range: date_range.clone(),
             });
         }
         specs
@@ -620,7 +621,24 @@ impl EventViewerApp {
             prev_cancel.store(true, Ordering::Relaxed);
         }
 
-        let specs = self.build_query_specs();
+        let date_range = if self.config.query_limit_mode == QueryLimitMode::DateRange {
+            match parse_date_range_local(&self.config.date_from, &self.config.date_to) {
+                Ok(range) => {
+                    self.time_filter = TimeFilter::All;
+                    Some(range)
+                }
+                Err(err) => {
+                    self.is_loading = false;
+                    self.status_message = err;
+                    self.status_is_error = true;
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+
+        let specs = self.build_query_specs(date_range);
         self.query_needs_refresh = false;
 
         if specs.is_empty() {
@@ -654,7 +672,20 @@ impl EventViewerApp {
             self.status_message = notice;
             self.status_is_error = true;
         } else {
-            self.status_message = format!("Читання журналів Windows ({} шт.)...", specs.len());
+            self.status_message = match self.config.query_limit_mode {
+                QueryLimitMode::All => {
+                    format!("Читання всіх подій із журналів Windows ({} шт.)...", specs.len())
+                }
+                QueryLimitMode::DateRange => format!(
+                    "Читання подій за період з {} по {} ({} шт.)...",
+                    self.config.date_from.trim(),
+                    self.config.date_to.trim(),
+                    specs.len()
+                ),
+                QueryLimitMode::Count => {
+                    format!("Читання журналів Windows ({} шт.)...", specs.len())
+                }
+            };
             self.status_is_error = false;
         }
 
@@ -897,10 +928,19 @@ impl EventViewerApp {
             };
             parts.push(format!("{} [{}]", log.name, desc));
         }
+        let limit_desc = match self.config.query_limit_mode {
+            QueryLimitMode::Count => format!("Ліміт/журнал: {}", self.config.max_events_per_log),
+            QueryLimitMode::All => "Ліміт/журнал: Всі".to_string(),
+            QueryLimitMode::DateRange => format!(
+                "Період: з {} по {}",
+                self.config.date_from.trim(),
+                self.config.date_to.trim()
+            ),
+        };
         if parts.is_empty() {
-            "—".to_string()
+            limit_desc
         } else {
-            parts.join(" ; ")
+            format!("{} | {limit_desc}", parts.join(" ; "))
         }
     }
 
@@ -1106,20 +1146,82 @@ impl EventViewerApp {
 
                 ui.label("Ліміт/журнал:");
                 let prev_limit = self.config.max_events_per_log;
+                let prev_mode = self.config.query_limit_mode;
+                let mut trigger_period_refresh = false;
+
                 egui::ComboBox::from_id_salt("max_events_combo")
-                    .width(78.0)
-                    .selected_text(self.config.max_events_per_log.to_string())
+                    .width(96.0)
+                    .selected_text(self.config.limit_label_uk())
                     .show_ui(ui, |ui| {
                         for val in [100usize, 250, 500, 1000, 2500, 5000] {
-                            ui.selectable_value(
-                                &mut self.config.max_events_per_log,
-                                val,
-                                val.to_string(),
-                            );
+                            let selected = self.config.query_limit_mode == QueryLimitMode::Count
+                                && self.config.max_events_per_log == val;
+                            if ui.selectable_label(selected, val.to_string()).clicked() {
+                                self.config.query_limit_mode = QueryLimitMode::Count;
+                                self.config.max_events_per_log = val;
+                            }
+                        }
+                        ui.separator();
+                        if ui
+                            .selectable_label(
+                                self.config.query_limit_mode == QueryLimitMode::All,
+                                "Всі",
+                            )
+                            .clicked()
+                        {
+                            self.config.query_limit_mode = QueryLimitMode::All;
+                        }
+                        if ui
+                            .selectable_label(
+                                self.config.query_limit_mode == QueryLimitMode::DateRange,
+                                "За період",
+                            )
+                            .clicked()
+                        {
+                            self.config.query_limit_mode = QueryLimitMode::DateRange;
                         }
                     });
-                if self.config.max_events_per_log != prev_limit {
+
+                if self.config.max_events_per_log != prev_limit
+                    || self.config.query_limit_mode != prev_mode
+                {
                     self.query_needs_refresh = true;
+                }
+
+                if self.config.query_limit_mode == QueryLimitMode::DateRange {
+                    ui.label("з:");
+                    let from_resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.config.date_from)
+                            .hint_text("01.12.2026")
+                            .desired_width(86.0),
+                    );
+                    ui.label("по:");
+                    let to_resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.config.date_to)
+                            .hint_text("31.12.2026")
+                            .desired_width(86.0),
+                    );
+                    if from_resp.changed() || to_resp.changed() {
+                        self.query_needs_refresh = true;
+                    }
+                    if (from_resp.lost_focus() || to_resp.lost_focus())
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                    {
+                        trigger_period_refresh = true;
+                    }
+                    if let Err(err) =
+                        parse_date_range_local(&self.config.date_from, &self.config.date_to)
+                    {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(200, 40, 40),
+                            egui::RichText::new("!").strong(),
+                        )
+                        .on_hover_text(err);
+                    }
+                }
+
+                if trigger_period_refresh && !self.is_loading {
+                    self.start_query(ui.ctx(), true);
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2050,12 +2152,57 @@ impl EventViewerApp {
                         .weak(),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.add(
-                            egui::DragValue::new(&mut self.settings_draft.max_events_per_log)
-                                .range(10..=50_000)
-                                .speed(25),
-                        );
-                        ui.label("Макс. подій на журнал:");
+                        if self.settings_draft.query_limit_mode == QueryLimitMode::DateRange {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.settings_draft.date_to)
+                                    .hint_text("31.12.2026")
+                                    .desired_width(82.0),
+                            );
+                            ui.label("по:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.settings_draft.date_from)
+                                    .hint_text("01.12.2026")
+                                    .desired_width(82.0),
+                            );
+                            ui.label("з:");
+                        }
+                        egui::ComboBox::from_id_salt("settings_max_events_combo")
+                            .width(96.0)
+                            .selected_text(self.settings_draft.limit_label_uk())
+                            .show_ui(ui, |ui| {
+                                for val in [100usize, 250, 500, 1000, 2500, 5000] {
+                                    let selected = self.settings_draft.query_limit_mode
+                                        == QueryLimitMode::Count
+                                        && self.settings_draft.max_events_per_log == val;
+                                    if ui.selectable_label(selected, val.to_string()).clicked() {
+                                        self.settings_draft.query_limit_mode =
+                                            QueryLimitMode::Count;
+                                        self.settings_draft.max_events_per_log = val;
+                                    }
+                                }
+                                ui.separator();
+                                if ui
+                                    .selectable_label(
+                                        self.settings_draft.query_limit_mode == QueryLimitMode::All,
+                                        "Всі",
+                                    )
+                                    .clicked()
+                                {
+                                    self.settings_draft.query_limit_mode = QueryLimitMode::All;
+                                }
+                                if ui
+                                    .selectable_label(
+                                        self.settings_draft.query_limit_mode
+                                            == QueryLimitMode::DateRange,
+                                        "За період",
+                                    )
+                                    .clicked()
+                                {
+                                    self.settings_draft.query_limit_mode =
+                                        QueryLimitMode::DateRange;
+                                }
+                            });
+                        ui.label("Ліміт/журнал:");
                         ui.separator();
                         ui.selectable_value(&mut self.settings_draft.dark_mode, true, "Темна");
                         ui.selectable_value(&mut self.settings_draft.dark_mode, false, "Світла");

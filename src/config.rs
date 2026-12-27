@@ -1,3 +1,4 @@
+use chrono::{Datelike, DateTime, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashSet;
 use std::fs;
@@ -149,10 +150,117 @@ impl LogConfig {
     }
 }
 
+/// Режим обмеження вибірки подій із кожного системного журналу.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueryLimitMode {
+    #[default]
+    Count,
+    All,
+    DateRange,
+}
+
+/// Діапазон дат у UTC для XPath-запиту Windows Event Log (`TimeCreated/@SystemTime`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DateRangeFilter {
+    pub start_utc_ms: i64,
+    pub end_utc_ms: i64,
+    pub start_iso_utc: String,
+    pub end_iso_utc: String,
+}
+
+pub fn default_date_from() -> String {
+    let today = Local::now().date_naive();
+    let first = NaiveDate::from_ymd_opt(today.year(), today.month(), 1).unwrap_or(today);
+    first.format("%d.%m.%Y").to_string()
+}
+
+pub fn default_date_to() -> String {
+    let today = Local::now().date_naive();
+    let (next_y, next_m) = if today.month() == 12 {
+        (today.year() + 1, 1)
+    } else {
+        (today.year(), today.month() + 1)
+    };
+    let last = NaiveDate::from_ymd_opt(next_y, next_m, 1)
+        .and_then(|d| d.pred_opt())
+        .unwrap_or(today);
+    last.format("%d.%m.%Y").to_string()
+}
+
+fn parse_local_datetime(input: &str, is_end: bool) -> Result<DateTime<Utc>, String> {
+    let s = input.trim();
+    if s.is_empty() {
+        return Err("Вкажіть дату (наприклад, 01.12.2026)".to_string());
+    }
+
+    let dt_formats = [
+        "%d.%m.%Y %H:%M:%S",
+        "%d.%m.%Y %H:%M",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d %H:%M",
+    ];
+    for fmt in dt_formats {
+        if let Ok(ndt) = NaiveDateTime::parse_from_str(s, fmt) {
+            let local_dt = Local
+                .from_local_datetime(&ndt)
+                .earliest()
+                .or_else(|| Local.from_local_datetime(&ndt).latest())
+                .ok_or_else(|| format!("Не вдалося перетворити локальний час: '{s}'"))?;
+            return Ok(local_dt.with_timezone(&Utc));
+        }
+    }
+
+    let date_formats = ["%d.%m.%Y", "%Y-%m-%d"];
+    for fmt in date_formats {
+        if let Ok(date) = NaiveDate::parse_from_str(s, fmt) {
+            let time = if is_end {
+                NaiveTime::from_hms_milli_opt(23, 59, 59, 999).unwrap()
+            } else {
+                NaiveTime::from_hms_milli_opt(0, 0, 0, 0).unwrap()
+            };
+            let ndt = date.and_time(time);
+            let local_dt = Local
+                .from_local_datetime(&ndt)
+                .earliest()
+                .or_else(|| Local.from_local_datetime(&ndt).latest())
+                .ok_or_else(|| format!("Не вдалося перетворити локальну дату: '{s}'"))?;
+            return Ok(local_dt.with_timezone(&Utc));
+        }
+    }
+
+    Err(format!(
+        "Некоректний формат дати '{s}' (використовуйте ДД.ММ.РРРР, напр. 01.12.2026)"
+    ))
+}
+
+/// Парсить період `з .. по ..` у локальному часі та перетворює в UTC-діапазон для `wevtapi.dll`.
+pub fn parse_date_range_local(from_str: &str, to_str: &str) -> Result<DateRangeFilter, String> {
+    let start_utc = parse_local_datetime(from_str, false)?;
+    let end_utc = parse_local_datetime(to_str, true)?;
+
+    if start_utc > end_utc {
+        return Err("Початкова дата ('з') не може бути пізніше за кінцеву ('по')".to_string());
+    }
+
+    Ok(DateRangeFilter {
+        start_utc_ms: start_utc.timestamp_millis(),
+        end_utc_ms: end_utc.timestamp_millis(),
+        start_iso_utc: start_utc.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
+        end_iso_utc: end_utc.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
+    })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default = "default_max_events")]
     pub max_events_per_log: usize,
+    #[serde(default)]
+    pub query_limit_mode: QueryLimitMode,
+    #[serde(default = "default_date_from")]
+    pub date_from: String,
+    #[serde(default = "default_date_to")]
+    pub date_to: String,
     #[serde(default)]
     pub dark_mode: bool,
     #[serde(default)]
@@ -165,6 +273,9 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             max_events_per_log: 500,
+            query_limit_mode: QueryLimitMode::Count,
+            date_from: default_date_from(),
+            date_to: default_date_to(),
             dark_mode: false,
             window: WindowState::default(),
             logs: vec![
@@ -238,9 +349,17 @@ impl Default for AppConfig {
 impl AppConfig {
     pub fn normalized(mut self) -> Self {
         if self.max_events_per_log == 0 {
+            self.query_limit_mode = QueryLimitMode::All;
             self.max_events_per_log = default_max_events();
+        } else {
+            self.max_events_per_log = self.max_events_per_log.clamp(10, 500_000);
         }
-        self.max_events_per_log = self.max_events_per_log.clamp(10, 50_000);
+        if self.date_from.trim().is_empty() {
+            self.date_from = default_date_from();
+        }
+        if self.date_to.trim().is_empty() {
+            self.date_to = default_date_to();
+        }
         self.window = self.window.sanitized();
         for log in &mut self.logs {
             log.name = log.name.trim().to_string();
@@ -249,6 +368,21 @@ impl AppConfig {
         }
         self.logs.retain(|l| !l.name.is_empty());
         self
+    }
+
+    pub fn effective_max_events(&self) -> Option<usize> {
+        match self.query_limit_mode {
+            QueryLimitMode::Count => Some(self.max_events_per_log.clamp(10, 500_000)),
+            QueryLimitMode::All | QueryLimitMode::DateRange => None,
+        }
+    }
+
+    pub fn limit_label_uk(&self) -> String {
+        match self.query_limit_mode {
+            QueryLimitMode::Count => self.max_events_per_log.to_string(),
+            QueryLimitMode::All => "Всі".to_string(),
+            QueryLimitMode::DateRange => "За період".to_string(),
+        }
     }
 
     pub fn find_event_name(&self, channel: &str, event_id: u32) -> Option<&str> {
@@ -515,5 +649,23 @@ mod tests {
         assert_eq!(good.width, 1500.0);
         assert_eq!(good.height, 901.0);
         assert!(good.fullscreen);
+    }
+
+    #[test]
+    fn parses_ukrainian_and_iso_date_ranges() {
+        let range = parse_date_range_local("01.12.2026", "31.12.2026").unwrap();
+        assert!(range.start_utc_ms < range.end_utc_ms);
+        assert!(range.start_iso_utc.ends_with('Z'));
+        assert!(range.end_iso_utc.ends_with('Z'));
+
+        let iso = parse_date_range_local("2026-12-01", "2026-12-31").unwrap();
+        assert_eq!(range.start_utc_ms, iso.start_utc_ms);
+        assert_eq!(range.end_utc_ms, iso.end_utc_ms);
+
+        let rev = parse_date_range_local("31.12.2026", "01.12.2026");
+        assert!(rev.is_err());
+
+        let bad = parse_date_range_local("99.99.2026", "31.12.2026");
+        assert!(bad.is_err());
     }
 }

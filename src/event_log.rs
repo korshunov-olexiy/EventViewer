@@ -1,4 +1,4 @@
-use crate::config::EventIdPattern;
+use crate::config::{DateRangeFilter, EventIdPattern};
 use chrono::{DateTime, Local, Utc};
 use quick_xml::Reader;
 use quick_xml::events::Event as XmlEvent;
@@ -19,7 +19,7 @@ use windows_sys::Win32::System::EventLog::{
     EvtQueryReverseDirection, EvtRender, EvtRenderEventXml,
 };
 
-const MAX_XPATH_CLAUSES_PER_QUERY: usize = 15;
+const MAX_XPATH_CLAUSES_PER_QUERY: usize = 12;
 const EVT_NEXT_BATCH_SIZE: usize = 64;
 const ERROR_EVT_INVALID_QUERY: u32 = 15001;
 
@@ -114,7 +114,10 @@ pub struct EventRecord {
 pub struct LogQuerySpec {
     pub channel: String,
     pub patterns: Vec<EventIdPattern>,
-    pub max_events: usize,
+    /// `None` означає завантаження всіх подій без обмеження кількості ("Всі" або "За період").
+    pub max_events: Option<usize>,
+    /// Необов'язковий діапазон дат у UTC для XPath-фільтра `TimeCreated/@SystemTime`.
+    pub date_range: Option<DateRangeFilter>,
 }
 
 #[derive(Debug, Clone)]
@@ -239,11 +242,24 @@ pub fn enumerate_local_channels() -> Result<Vec<String>, String> {
     Ok(channels)
 }
 
-/// Будує один або кілька XPath-запитів із чанкінгом по ≤15 умов, щоб обійти
-/// обмеження двигуна XPath Windows Event Log на складність виразу.
-pub fn build_xpath_queries(patterns: &[EventIdPattern]) -> Vec<String> {
+/// Будує один або кілька XPath-запитів із чанкінгом по ≤12 умов (обхід обмеження
+/// двигуна XPath Windows Event Log) та опційним фільтром `TimeCreated/@SystemTime`.
+pub fn build_xpath_queries(
+    patterns: &[EventIdPattern],
+    date_range: Option<&DateRangeFilter>,
+) -> Vec<String> {
+    let time_clause = date_range.map(|r| {
+        format!(
+            "TimeCreated[@SystemTime>='{}' and @SystemTime<='{}']",
+            r.start_iso_utc, r.end_iso_utc
+        )
+    });
+
     if patterns.is_empty() {
-        return vec!["*".to_string()];
+        return match time_clause {
+            Some(tc) => vec![format!("*[System[{tc}]]")],
+            None => vec!["*".to_string()],
+        };
     }
 
     patterns
@@ -254,7 +270,10 @@ pub fn build_xpath_queries(patterns: &[EventIdPattern]) -> Vec<String> {
                 .map(EventIdPattern::to_xpath_clause)
                 .collect::<Vec<_>>()
                 .join(" or ");
-            format!("*[System[({expr})]]")
+            match &time_clause {
+                Some(tc) => format!("*[System[({expr}) and {tc}]]"),
+                None => format!("*[System[({expr})]]"),
+            }
         })
         .collect()
 }
@@ -340,7 +359,7 @@ fn query_single_channel(
     cancel: &Arc<AtomicBool>,
     publisher_cache: &mut HashMap<String, Option<EvtHandle>>,
 ) -> Result<Vec<EventRecord>, (u32, String)> {
-    let xpaths = build_xpath_queries(&spec.patterns);
+    let xpaths = build_xpath_queries(&spec.patterns, spec.date_range.as_ref());
     let channel_w = to_wide_null(&spec.channel);
     let mut seen_record_ids: HashSet<u64> = HashSet::new();
     let mut results: Vec<EventRecord> = Vec::new();
@@ -370,8 +389,13 @@ fn query_single_channel(
         let mut chunk_collected = 0usize;
         let mut raw_events = [0isize; EVT_NEXT_BATCH_SIZE];
 
-        while chunk_collected < spec.max_events && !cancel.load(Ordering::Relaxed) {
-            let to_fetch = (spec.max_events - chunk_collected).min(EVT_NEXT_BATCH_SIZE) as u32;
+        while spec.max_events.is_none_or(|limit| chunk_collected < limit)
+            && !cancel.load(Ordering::Relaxed)
+        {
+            let to_fetch = match spec.max_events {
+                Some(limit) => (limit - chunk_collected).min(EVT_NEXT_BATCH_SIZE),
+                None => EVT_NEXT_BATCH_SIZE,
+            } as u32;
             let mut returned: u32 = 0;
 
             let ok = unsafe {
@@ -430,7 +454,9 @@ fn query_single_channel(
             .cmp(&a.timestamp_utc_ms)
             .then_with(|| b.record_id.cmp(&a.record_id))
     });
-    results.truncate(spec.max_events);
+    if let Some(limit) = spec.max_events {
+        results.truncate(limit);
+    }
 
     Ok(results)
 }
@@ -837,9 +863,15 @@ mod tests {
     #[test]
     fn chunks_large_xpath_queries() {
         let patterns: Vec<EventIdPattern> = (1..=35).map(EventIdPattern::Single).collect();
-        let queries = build_xpath_queries(&patterns);
+        let queries = build_xpath_queries(&patterns, None);
         assert_eq!(queries.len(), 3);
         assert!(queries[0].starts_with("*[System[(EventID=1 or "));
+
+        let range = crate::config::parse_date_range_local("01.12.2026", "31.12.2026").unwrap();
+        let dated = build_xpath_queries(&[EventIdPattern::Single(6005)], Some(&range));
+        assert_eq!(dated.len(), 1);
+        assert!(dated[0].contains("EventID=6005"));
+        assert!(dated[0].contains("TimeCreated[@SystemTime>='"));
     }
 
     #[test]
@@ -856,7 +888,8 @@ mod tests {
         let spec = LogQuerySpec {
             channel: "System".to_string(),
             patterns: vec![],
-            max_events: 5,
+            max_events: Some(5),
+            date_range: None,
         };
         let res = query_logs(&[spec], &cancel);
         assert!(res.warnings.is_empty(), "Unexpected warnings: {:?}", res.warnings);
@@ -864,6 +897,37 @@ mod tests {
         assert!(res.events.len() <= 5);
         assert!(!res.events[0].message.is_empty());
         assert!(!res.events[0].time_local.is_empty());
+    }
+
+    #[test]
+    fn queries_real_system_event_log_with_date_range() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let today = Local::now().date_naive();
+        let week_ago = today - chrono::Duration::days(7);
+        let range = crate::config::parse_date_range_local(
+            &week_ago.format("%d.%m.%Y").to_string(),
+            &today.format("%d.%m.%Y").to_string(),
+        )
+        .unwrap();
+        let spec = LogQuerySpec {
+            channel: "System".to_string(),
+            patterns: vec![],
+            max_events: Some(10),
+            date_range: Some(range.clone()),
+        };
+        let res = query_logs(&[spec], &cancel);
+        assert!(
+            res.warnings.is_empty(),
+            "XPath date range query failed: {:?}",
+            res.warnings
+        );
+        for ev in &res.events {
+            assert!(
+                ev.timestamp_utc_ms >= range.start_utc_ms
+                    && ev.timestamp_utc_ms <= range.end_utc_ms,
+                "Event timestamp outside requested date range"
+            );
+        }
     }
 
     #[test]
