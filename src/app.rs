@@ -1,7 +1,8 @@
 use crate::config::{
     AppConfig, DateRangeFilter, EventIdEntry, EventIdPattern, LogConfig, QueryLimitMode,
     WindowState, default_config_path, load_config, load_or_create_config, parse_custom_event_ids,
-    parse_date_range_local, save_config, save_window_state_only,
+    parse_date_range_local, save_config, save_limit_settings_only, save_window_state_only,
+    today_date_range_local, week_date_range_local,
 };
 use crate::elevation::{ElevationHandoffState, SavedLogFilter, relaunch_elevated};
 use crate::event_log::{
@@ -621,21 +622,31 @@ impl EventViewerApp {
             prev_cancel.store(true, Ordering::Relaxed);
         }
 
-        let date_range = if self.config.query_limit_mode == QueryLimitMode::DateRange {
-            match parse_date_range_local(&self.config.date_from, &self.config.date_to) {
-                Ok(range) => {
-                    self.time_filter = TimeFilter::All;
-                    Some(range)
-                }
-                Err(err) => {
-                    self.is_loading = false;
-                    self.status_message = err;
-                    self.status_is_error = true;
-                    return;
+        let date_range = match self.config.query_limit_mode {
+            QueryLimitMode::Today => {
+                self.time_filter = TimeFilter::All;
+                Some(today_date_range_local())
+            }
+            QueryLimitMode::Week => {
+                self.time_filter = TimeFilter::All;
+                Some(week_date_range_local())
+            }
+            QueryLimitMode::DateRange => {
+                match parse_date_range_local(&self.config.date_from, &self.config.date_to) {
+                    Ok(range) => {
+                        self.time_filter = TimeFilter::All;
+                        let _ = save_limit_settings_only(&self.config_path, &self.config);
+                        Some(range)
+                    }
+                    Err(err) => {
+                        self.is_loading = false;
+                        self.status_message = err;
+                        self.status_is_error = true;
+                        return;
+                    }
                 }
             }
-        } else {
-            None
+            QueryLimitMode::Count | QueryLimitMode::All => None,
         };
 
         let specs = self.build_query_specs(date_range);
@@ -675,6 +686,12 @@ impl EventViewerApp {
             self.status_message = match self.config.query_limit_mode {
                 QueryLimitMode::All => {
                     format!("Читання всіх подій із журналів Windows ({} шт.)...", specs.len())
+                }
+                QueryLimitMode::Today => {
+                    format!("Читання подій за сьогодні ({} шт.)...", specs.len())
+                }
+                QueryLimitMode::Week => {
+                    format!("Читання подій за тиждень ({} шт.)...", specs.len())
                 }
                 QueryLimitMode::DateRange => format!(
                     "Читання подій за період з {} по {} ({} шт.)...",
@@ -930,6 +947,8 @@ impl EventViewerApp {
         }
         let limit_desc = match self.config.query_limit_mode {
             QueryLimitMode::Count => format!("Ліміт/журнал: {}", self.config.max_events_per_log),
+            QueryLimitMode::Today => "Період: Сьогодні".to_string(),
+            QueryLimitMode::Week => "Період: Тиждень".to_string(),
             QueryLimitMode::All => "Ліміт/журнал: Всі".to_string(),
             QueryLimitMode::DateRange => format!(
                 "Період: з {} по {}",
@@ -1148,9 +1167,14 @@ impl EventViewerApp {
                 let prev_limit = self.config.max_events_per_log;
                 let prev_mode = self.config.query_limit_mode;
                 let mut trigger_period_refresh = false;
+                let combo_popup_height = ui
+                    .input(|i| i.viewport().inner_rect)
+                    .map(|r| (r.height() - 80.0).clamp(340.0, 520.0))
+                    .unwrap_or(420.0);
 
                 egui::ComboBox::from_id_salt("max_events_combo")
-                    .width(96.0)
+                    .width(106.0)
+                    .height(combo_popup_height)
                     .selected_text(self.config.limit_label_uk())
                     .show_ui(ui, |ui| {
                         for val in [100usize, 250, 500, 1000, 2500, 5000] {
@@ -1164,12 +1188,21 @@ impl EventViewerApp {
                         ui.separator();
                         if ui
                             .selectable_label(
-                                self.config.query_limit_mode == QueryLimitMode::All,
-                                "Всі",
+                                self.config.query_limit_mode == QueryLimitMode::Today,
+                                "Сьогодні",
                             )
                             .clicked()
                         {
-                            self.config.query_limit_mode = QueryLimitMode::All;
+                            self.config.query_limit_mode = QueryLimitMode::Today;
+                        }
+                        if ui
+                            .selectable_label(
+                                self.config.query_limit_mode == QueryLimitMode::Week,
+                                "Тиждень",
+                            )
+                            .clicked()
+                        {
+                            self.config.query_limit_mode = QueryLimitMode::Week;
                         }
                         if ui
                             .selectable_label(
@@ -1180,12 +1213,23 @@ impl EventViewerApp {
                         {
                             self.config.query_limit_mode = QueryLimitMode::DateRange;
                         }
+                        ui.separator();
+                        if ui
+                            .selectable_label(
+                                self.config.query_limit_mode == QueryLimitMode::All,
+                                "Всі",
+                            )
+                            .clicked()
+                        {
+                            self.config.query_limit_mode = QueryLimitMode::All;
+                        }
                     });
 
                 if self.config.max_events_per_log != prev_limit
                     || self.config.query_limit_mode != prev_mode
                 {
                     self.query_needs_refresh = true;
+                    let _ = save_limit_settings_only(&self.config_path, &self.config);
                 }
 
                 if self.config.query_limit_mode == QueryLimitMode::DateRange {
@@ -1204,14 +1248,17 @@ impl EventViewerApp {
                     if from_resp.changed() || to_resp.changed() {
                         self.query_needs_refresh = true;
                     }
+                    let range_res =
+                        parse_date_range_local(&self.config.date_from, &self.config.date_to);
+                    if (from_resp.lost_focus() || to_resp.lost_focus()) && range_res.is_ok() {
+                        let _ = save_limit_settings_only(&self.config_path, &self.config);
+                    }
                     if (from_resp.lost_focus() || to_resp.lost_focus())
                         && ui.input(|i| i.key_pressed(egui::Key::Enter))
                     {
                         trigger_period_refresh = true;
                     }
-                    if let Err(err) =
-                        parse_date_range_local(&self.config.date_from, &self.config.date_to)
-                    {
+                    if let Err(err) = range_res {
                         ui.colored_label(
                             egui::Color32::from_rgb(200, 40, 40),
                             egui::RichText::new("!").strong(),
@@ -2166,8 +2213,13 @@ impl EventViewerApp {
                             );
                             ui.label("з:");
                         }
+                        let settings_combo_h = ui
+                            .input(|i| i.viewport().inner_rect)
+                            .map(|r| (r.height() - 100.0).clamp(340.0, 520.0))
+                            .unwrap_or(420.0);
                         egui::ComboBox::from_id_salt("settings_max_events_combo")
-                            .width(96.0)
+                            .width(106.0)
+                            .height(settings_combo_h)
                             .selected_text(self.settings_draft.limit_label_uk())
                             .show_ui(ui, |ui| {
                                 for val in [100usize, 250, 500, 1000, 2500, 5000] {
@@ -2183,12 +2235,23 @@ impl EventViewerApp {
                                 ui.separator();
                                 if ui
                                     .selectable_label(
-                                        self.settings_draft.query_limit_mode == QueryLimitMode::All,
-                                        "Всі",
+                                        self.settings_draft.query_limit_mode
+                                            == QueryLimitMode::Today,
+                                        "Сьогодні",
                                     )
                                     .clicked()
                                 {
-                                    self.settings_draft.query_limit_mode = QueryLimitMode::All;
+                                    self.settings_draft.query_limit_mode = QueryLimitMode::Today;
+                                }
+                                if ui
+                                    .selectable_label(
+                                        self.settings_draft.query_limit_mode
+                                            == QueryLimitMode::Week,
+                                        "Тиждень",
+                                    )
+                                    .clicked()
+                                {
+                                    self.settings_draft.query_limit_mode = QueryLimitMode::Week;
                                 }
                                 if ui
                                     .selectable_label(
@@ -2200,6 +2263,16 @@ impl EventViewerApp {
                                 {
                                     self.settings_draft.query_limit_mode =
                                         QueryLimitMode::DateRange;
+                                }
+                                ui.separator();
+                                if ui
+                                    .selectable_label(
+                                        self.settings_draft.query_limit_mode == QueryLimitMode::All,
+                                        "Всі",
+                                    )
+                                    .clicked()
+                                {
+                                    self.settings_draft.query_limit_mode = QueryLimitMode::All;
                                 }
                             });
                         ui.label("Ліміт/журнал:");
@@ -2700,6 +2773,7 @@ impl eframe::App for EventViewerApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.persist_window_state_if_changed();
+        let _ = save_limit_settings_only(&self.config_path, &self.config);
     }
 }
 

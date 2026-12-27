@@ -1,4 +1,4 @@
-use chrono::{Datelike, DateTime, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
+use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashSet;
 use std::fs;
@@ -156,8 +156,10 @@ impl LogConfig {
 pub enum QueryLimitMode {
     #[default]
     Count,
-    All,
+    Today,
+    Week,
     DateRange,
+    All,
 }
 
 /// Діапазон дат у UTC для XPath-запиту Windows Event Log (`TimeCreated/@SystemTime`).
@@ -249,6 +251,22 @@ pub fn parse_date_range_local(from_str: &str, to_str: &str) -> Result<DateRangeF
         start_iso_utc: start_utc.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
         end_iso_utc: end_utc.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
     })
+}
+
+/// Будує UTC-діапазон для режиму «Сьогодні» (від 00:00:00.000 до 23:59:59.999 локального дня).
+pub fn today_date_range_local() -> DateRangeFilter {
+    let today = Local::now().date_naive();
+    let s = today.format("%d.%m.%Y").to_string();
+    parse_date_range_local(&s, &s).expect("today date range is always valid")
+}
+
+/// Будує UTC-діапазон для режиму «Тиждень» (останні 7 днів включно із сьогоднішнім).
+pub fn week_date_range_local() -> DateRangeFilter {
+    let today = Local::now().date_naive();
+    let start = today - Duration::days(7);
+    let from_s = start.format("%d.%m.%Y").to_string();
+    let to_s = today.format("%d.%m.%Y").to_string();
+    parse_date_range_local(&from_s, &to_s).expect("week date range is always valid")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -373,15 +391,20 @@ impl AppConfig {
     pub fn effective_max_events(&self) -> Option<usize> {
         match self.query_limit_mode {
             QueryLimitMode::Count => Some(self.max_events_per_log.clamp(10, 500_000)),
-            QueryLimitMode::All | QueryLimitMode::DateRange => None,
+            QueryLimitMode::Today
+            | QueryLimitMode::Week
+            | QueryLimitMode::DateRange
+            | QueryLimitMode::All => None,
         }
     }
 
     pub fn limit_label_uk(&self) -> String {
         match self.query_limit_mode {
             QueryLimitMode::Count => self.max_events_per_log.to_string(),
-            QueryLimitMode::All => "Всі".to_string(),
+            QueryLimitMode::Today => "Сьогодні".to_string(),
+            QueryLimitMode::Week => "Тиждень".to_string(),
             QueryLimitMode::DateRange => "За період".to_string(),
+            QueryLimitMode::All => "Всі".to_string(),
         }
     }
 
@@ -555,6 +578,17 @@ pub fn save_window_state_only(
     save_config(path, &cfg)
 }
 
+/// Оновлює лише параметри вибірки («Ліміт/журнал»: режим, ліміт, дати періоду) у `config.json`,
+/// не затираючи інші незбережені тимчасові зміни користувача.
+pub fn save_limit_settings_only(path: &Path, source: &AppConfig) -> Result<(), String> {
+    let mut cfg = load_config(path).unwrap_or_else(|_| source.clone());
+    cfg.query_limit_mode = source.query_limit_mode;
+    cfg.max_events_per_log = source.max_events_per_log.clamp(10, 500_000);
+    cfg.date_from = source.date_from.clone();
+    cfg.date_to = source.date_to.clone();
+    save_config(path, &cfg)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -667,5 +701,12 @@ mod tests {
 
         let bad = parse_date_range_local("99.99.2026", "31.12.2026");
         assert!(bad.is_err());
+
+        let today = today_date_range_local();
+        assert!(today.start_utc_ms < today.end_utc_ms);
+
+        let week = week_date_range_local();
+        assert!(week.start_utc_ms < today.start_utc_ms);
+        assert_eq!(week.end_utc_ms, today.end_utc_ms);
     }
 }
